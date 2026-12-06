@@ -1,0 +1,10 @@
+LIBC {
+    global:
+        android_dlopen_ext;
+        atrace_get_enabled_tags;
+};
+
+LIBVNDKSUPPORT {
+    global:
+        android_load_sphal_library;
+};

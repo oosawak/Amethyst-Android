@@ -1,6 +1,7 @@
 #include <jni.h>
 #include <assert.h>
 #include <dlfcn.h>
+#include <android/log.h>
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -103,6 +104,8 @@ void* load_turnip_vulkan() {
     if(getenv("POJAV_LOAD_TURNIP") == NULL) return NULL;
     if(g_vulkan_ptr) return g_vulkan_ptr;
 
+    __android_log_print(ANDROID_LOG_INFO, "AmethystVulkan", "Turnip requested; native dir=%s", getenv("POJAV_NATIVEDIR"));
+
     const char* native_dir = getenv("POJAV_NATIVEDIR");
     const char* cache_dir = getenv("TMPDIR");
     vulkanLoaderNs = private_create_namespace(
@@ -114,20 +117,39 @@ void* load_turnip_vulkan() {
             NULL,
             __builtin_return_address(0)
             );
-    // Load the hook so it's first to the symbol table and thus hooks
-    linker_ns_dlopen("liblinkerhook.so", RTLD_LOCAL | RTLD_NOW, vulkanLoaderNs);
-    // Grants the namespace access to system libs.
-    private_link_namespaces_all_libs(vulkanLoaderNs, get_escape_namespace());
+    // The hook has libandroidnsbypass.so as a DT_NEEDED dependency. Make the
+    // namespace link available before loading it, otherwise the isolated
+    // namespace cannot resolve the hook's dependencies.
+    if (!private_link_namespaces_all_libs(vulkanLoaderNs, get_escape_namespace())) {
+        __android_log_print(ANDROID_LOG_ERROR, "AmethystVulkan",
+                            "Failed to link Vulkan loader namespace to system libraries");
+        return NULL;
+    }
+    void *hook_handle = linker_ns_dlopen("liblinkerhook.so", RTLD_GLOBAL | RTLD_NOW, vulkanLoaderNs);
+    if (hook_handle == NULL) {
+        __android_log_print(ANDROID_LOG_ERROR, "AmethystVulkan",
+                            "Failed to load liblinkerhook.so: %s", dlerror());
+        return NULL;
+    }
+    __android_log_print(ANDROID_LOG_INFO, "AmethystVulkan",
+                        "Loaded liblinkerhook.so handle=%p", hook_handle);
     #if defined(__aarch64__) || defined(__x86_64__)
     #define VULKAN_LOADER_PATH "/system/lib64/libvulkan.so"
     #elif defined(__arm__) || defined(__i386__)
     #define VULKAN_LOADER_PATH "/system/lib/libvulkan.so"
     #endif
-    return linker_ns_dlopen_unique(
+    void *handle = linker_ns_dlopen_unique(
             VULKAN_LOADER_PATH,
             cache_dir,
             RTLD_LOCAL | RTLD_NOW,
             vulkanLoaderNs);
+    void *entry = handle ? dlsym(handle, "vkGetInstanceProcAddr") : NULL;
+    Dl_info entry_info = {0};
+    dladdr(entry, &entry_info);
+    __android_log_print(ANDROID_LOG_INFO, "AmethystVulkan",
+                        "Turnip unique loader handle=%p gipa=%p image=%s",
+                        handle, entry, entry_info.dli_fname ? entry_info.dli_fname : "<unknown>");
+    return handle;
 }
 
 static void set_vulkan_ptr(void* ptr) {

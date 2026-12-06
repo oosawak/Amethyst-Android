@@ -17,6 +17,7 @@ static uint64_t (*atrace_get_enabled_tags_p)();
 __attribute__((visibility("default"), used)) void *android_dlopen_ext(const char *filename, int flags, const android_dlextinfo *extinfo) {
     if(!strstr(filename, "vulkan."))
         return private_dlopen_ext(filename, flags, extinfo, &android_dlopen_ext);
+    LOGI("Turnip hook intercepted Vulkan driver request: %s", filename);
     if (!turnipHandle){
         // We aren't checking for flags haha.
         // This namespace must be isolated to keep shenanigans at bay
@@ -38,11 +39,13 @@ __attribute__((visibility("default"), used)) void *android_dlopen_ext(const char
             printf("AdrenoSupp: Failed to load Turnip!\n%s\n", dlerror());
             return NULL;
         }
+        LOGI("Turnip hook loaded libvulkan_freedreno.so handle=%p", turnipHandle);
     }
     return turnipHandle;
 }
 
 __attribute__((visibility("default"), used)) void *android_load_sphal_library(const char *filename, int flags) {
+    LOGI("Turnip hook intercepted SP-HAL request: %s", filename);
     // https://cs.android.com/android/platform/superproject/+/android-latest-release:system/core/libvndksupport/linker.cpp;drc=5248c5d72ad2a14f3426b7872b8867f97818650f;l=42
     const char *sphal_namespaces[3] = {
             "sphal", "vendor", "default"

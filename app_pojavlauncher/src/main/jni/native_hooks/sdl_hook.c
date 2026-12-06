@@ -10,6 +10,140 @@
 #include <jni.h>
 #include <stdlib.h>
 #include <pthread.h>
+#include <string.h>
+#include <vulkan/vulkan.h>
+
+extern void* maybe_load_vulkan();
+
+typedef void *(*sdl_dlopen_func_t)(const char *, int);
+typedef int (*sdl_dlclose_func_t)(void *);
+
+static void log_vulkan_device_capabilities(void *handle) {
+    PFN_vkGetInstanceProcAddr get_instance_proc_addr =
+            (PFN_vkGetInstanceProcAddr)dlsym(handle, "vkGetInstanceProcAddr");
+    if (get_instance_proc_addr == NULL) {
+        LOGE("Vulkan capability probe: vkGetInstanceProcAddr not found");
+        return;
+    }
+
+    PFN_vkEnumerateInstanceVersion enumerate_instance_version =
+            (PFN_vkEnumerateInstanceVersion)get_instance_proc_addr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion");
+    uint32_t loader_version = VK_API_VERSION_1_0;
+    if (enumerate_instance_version != NULL) {
+        enumerate_instance_version(&loader_version);
+    }
+    LOGI("Vulkan capability probe: loader API %u.%u.%u",
+         VK_VERSION_MAJOR(loader_version), VK_VERSION_MINOR(loader_version), VK_VERSION_PATCH(loader_version));
+
+    PFN_vkCreateInstance create_instance =
+            (PFN_vkCreateInstance)get_instance_proc_addr(VK_NULL_HANDLE, "vkCreateInstance");
+    if (create_instance == NULL) {
+        LOGE("Vulkan capability probe: vkCreateInstance not found");
+        return;
+    }
+
+    VkApplicationInfo application_info = {
+            .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            .pApplicationName = "Amethyst Vulkan capability probe",
+            .apiVersion = VK_API_VERSION_1_0,
+    };
+    VkInstanceCreateInfo instance_info = {
+            .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            .pApplicationInfo = &application_info,
+    };
+    VkInstance instance = VK_NULL_HANDLE;
+    VkResult result = create_instance(&instance_info, NULL, &instance);
+    if (result != VK_SUCCESS) {
+        LOGE("Vulkan capability probe: vkCreateInstance failed: %d", result);
+        return;
+    }
+
+    PFN_vkEnumeratePhysicalDevices enumerate_devices =
+            (PFN_vkEnumeratePhysicalDevices)get_instance_proc_addr(instance, "vkEnumeratePhysicalDevices");
+    PFN_vkGetPhysicalDeviceProperties get_properties =
+            (PFN_vkGetPhysicalDeviceProperties)get_instance_proc_addr(instance, "vkGetPhysicalDeviceProperties");
+    PFN_vkGetPhysicalDeviceFeatures get_features =
+            (PFN_vkGetPhysicalDeviceFeatures)get_instance_proc_addr(instance, "vkGetPhysicalDeviceFeatures");
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties get_queue_properties =
+            (PFN_vkGetPhysicalDeviceQueueFamilyProperties)get_instance_proc_addr(instance, "vkGetPhysicalDeviceQueueFamilyProperties");
+    PFN_vkEnumerateDeviceExtensionProperties enumerate_extensions =
+            (PFN_vkEnumerateDeviceExtensionProperties)get_instance_proc_addr(instance, "vkEnumerateDeviceExtensionProperties");
+
+    if (enumerate_devices && get_properties && get_features && get_queue_properties && enumerate_extensions) {
+        uint32_t device_count = 0;
+        if (enumerate_devices(instance, &device_count, NULL) == VK_SUCCESS && device_count > 0) {
+            VkPhysicalDevice devices[8];
+            if (device_count > 8) device_count = 8;
+            if (enumerate_devices(instance, &device_count, devices) == VK_SUCCESS) {
+                for (uint32_t i = 0; i < device_count; i++) {
+                    VkPhysicalDeviceProperties properties;
+                    VkPhysicalDeviceFeatures features;
+                    get_properties(devices[i], &properties);
+                    get_features(devices[i], &features);
+                    LOGI("Vulkan capability probe: device=%s API=%u.%u.%u geometry=%u tessellation=%u multiDrawIndirect=%u",
+                         properties.deviceName,
+                         VK_VERSION_MAJOR(properties.apiVersion), VK_VERSION_MINOR(properties.apiVersion), VK_VERSION_PATCH(properties.apiVersion),
+                         features.geometryShader, features.tessellationShader, features.multiDrawIndirect);
+
+                    uint32_t queue_count = 0;
+                    get_queue_properties(devices[i], &queue_count, NULL);
+                    VkQueueFamilyProperties queues[16];
+                    if (queue_count > 16) queue_count = 16;
+                    get_queue_properties(devices[i], &queue_count, queues);
+                    for (uint32_t q = 0; q < queue_count; q++) {
+                        LOGI("Vulkan capability probe: queue[%u] flags=0x%x count=%u",
+                             q, queues[q].queueFlags, queues[q].queueCount);
+                    }
+
+                    uint32_t extension_count = 0;
+                    if (enumerate_extensions(devices[i], NULL, &extension_count, NULL) == VK_SUCCESS && extension_count > 0) {
+                        VkExtensionProperties extensions[256];
+                        if (extension_count > 256) extension_count = 256;
+                        if (enumerate_extensions(devices[i], NULL, &extension_count, extensions) == VK_SUCCESS) {
+                            for (uint32_t e = 0; e < extension_count; e++) {
+                                LOGI("Vulkan capability probe: extension=%s", extensions[e].extensionName);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    PFN_vkDestroyInstance destroy_instance =
+            (PFN_vkDestroyInstance)get_instance_proc_addr(instance, "vkDestroyInstance");
+    if (destroy_instance) destroy_instance(instance, NULL);
+}
+
+static void *custom_sdl_dlopen(const char *filename, int flags) {
+    const char *basename = filename ? strrchr(filename, '/') : NULL;
+    basename = basename ? basename + 1 : filename;
+
+    if (basename && strcmp(basename, "libvulkan.so") == 0 && getenv("POJAV_LOAD_TURNIP") != NULL) {
+        void *handle = maybe_load_vulkan();
+        LOGI("SDL Vulkan loader routed to Amethyst driver handle: %p", handle);
+        if (handle) log_vulkan_device_capabilities(handle);
+        BYTEHOOK_POP_STACK();
+        return handle;
+    }
+
+    void *handle = BYTEHOOK_CALL_PREV(custom_sdl_dlopen, sdl_dlopen_func_t, filename, flags);
+    BYTEHOOK_POP_STACK();
+    return handle;
+}
+
+static int custom_sdl_dlclose(void *handle) {
+    if (handle && getenv("POJAV_LOAD_TURNIP") != NULL && handle == maybe_load_vulkan()) {
+        // The loader handle is shared with LWJGL and remains owned by the game process.
+        LOGI("SDL Vulkan loader handle is shared; keeping it alive: %p", handle);
+        BYTEHOOK_POP_STACK();
+        return 0;
+    }
+
+    int result = BYTEHOOK_CALL_PREV(custom_sdl_dlclose, sdl_dlclose_func_t, handle);
+    BYTEHOOK_POP_STACK();
+    return result;
+}
 
 DECL_DLSYM(SDL_InitSubSystem)
 DECL_DLSYM(SDL_OpenGamepad)
@@ -378,12 +512,14 @@ custom_SDL_CloseGamepad_Func(SDL_Gamepad *gamepad)
     );
 }
 
-void create_sdl_hooks(bytehook_hook_all_t bytehook_hook_all_p) {
+void create_sdl_hooks(bytehook_hook_all_t bytehook_hook_all_p, bytehook_hook_single_t bytehook_hook_single_p) {
     // Don't set callee_path_name to anything besides NULL or else it won't be able to find the symbol
     bytehook_stub_t stub_SDL_InitSubSystem = bytehook_hook_all_p(NULL, "SDL_InitSubSystem", &custom_SDL_InitSubSystem_Func, NULL, NULL);
     bytehook_stub_t stub_SDL_OpenJoystick = bytehook_hook_all_p(NULL, "SDL_OpenJoystick", &custom_SDL_OpenJoystick_Func, NULL, NULL);
     bytehook_stub_t stub_SDL_OpenGamepad  = bytehook_hook_all_p(NULL, "SDL_OpenGamepad",  &custom_SDL_OpenGamepad_Func,  NULL, NULL);
     bytehook_stub_t stub_SDL_CloseJoystick = bytehook_hook_all_p(NULL, "SDL_CloseJoystick", &custom_SDL_CloseJoystick_Func, NULL, NULL);
     bytehook_stub_t stub_SDL_CloseGamepad  = bytehook_hook_all_p(NULL, "SDL_CloseGamepad",  &custom_SDL_CloseGamepad_Func,  NULL, NULL);
-    LOGI("Successfully initialized SDL hook, stub: %p\n", stub_SDL_InitSubSystem);
+    bytehook_stub_t stub_sdl_dlopen = bytehook_hook_single_p("libSDL3.so", NULL, "dlopen", &custom_sdl_dlopen, NULL, NULL);
+    bytehook_stub_t stub_sdl_dlclose = bytehook_hook_single_p("libSDL3.so", NULL, "dlclose", &custom_sdl_dlclose, NULL, NULL);
+    LOGI("Successfully initialized SDL hooks, stubs: %p %p %p\n", stub_SDL_InitSubSystem, stub_sdl_dlopen, stub_sdl_dlclose);
 }

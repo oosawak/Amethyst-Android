@@ -69,6 +69,7 @@ LOCAL_SHARED_LIBRARIES := androidnsbypass
 LOCAL_SRC_FILES := \
 	driver_helper/internal_android_dlopen_hook/turnip/hook.c
 LOCAL_LDFLAGS := -z global # Used so symbol resolving prioritizes this over everything else
+LOCAL_LDFLAGS += -Wl,--version-script=$(LOCAL_PATH)/driver_helper/internal_android_dlopen_hook/turnip/linkerhook.map
 include $(BUILD_SHARED_LIBRARY)
 #endif
 
