@@ -1,6 +1,7 @@
 #include <jni.h>
 #include <assert.h>
 #include <dlfcn.h>
+#include <elf.h>
 #include <android/log.h>
 
 #include <stdbool.h>
@@ -100,6 +101,85 @@ EXTERNAL_API void* pojavGetCurrentContext() {
 
 static void *g_vulkan_ptr = NULL;
 static struct android_namespace_t* vulkanLoaderNs;
+
+// Report the function that the Android 10 Vulkan loader will actually call.
+// dlsym(handle, ...) is insufficient here: it walks the loader's dependencies,
+// while this inspects the already-relocated PLT slot used by libvulkan.so.
+static void log_vulkan_dlopen_binding(void *loader_handle, void *loader_entry) {
+#if defined(__aarch64__)
+    Dl_info loader_info = {0};
+    if (!dladdr(loader_entry, &loader_info) || loader_info.dli_fbase == NULL) {
+        __android_log_print(ANDROID_LOG_WARN, "AmethystVulkan",
+                            "Cannot locate Vulkan loader image for PLT inspection");
+        return;
+    }
+
+    const Elf64_Ehdr *ehdr = (const Elf64_Ehdr *) loader_info.dli_fbase;
+    if (ehdr->e_ident[EI_CLASS] != ELFCLASS64 || ehdr->e_phentsize != sizeof(Elf64_Phdr)) {
+        __android_log_print(ANDROID_LOG_WARN, "AmethystVulkan",
+                            "Unexpected Vulkan loader ELF header");
+        return;
+    }
+
+    const Elf64_Phdr *phdrs = (const Elf64_Phdr *)
+            ((const uint8_t *) ehdr + ehdr->e_phoff);
+    const Elf64_Dyn *dynamic = NULL;
+    for (Elf64_Half i = 0; i < ehdr->e_phnum; ++i) {
+        if (phdrs[i].p_type == PT_DYNAMIC) {
+            dynamic = (const Elf64_Dyn *) ((const uint8_t *) ehdr + phdrs[i].p_vaddr);
+            break;
+        }
+    }
+    if (dynamic == NULL) {
+        __android_log_print(ANDROID_LOG_WARN, "AmethystVulkan",
+                            "Vulkan loader has no PT_DYNAMIC segment");
+        return;
+    }
+
+    const Elf64_Sym *symtab = NULL;
+    const char *strtab = NULL;
+    const Elf64_Rela *rela = NULL;
+    size_t rela_size = 0;
+    for (const Elf64_Dyn *d = dynamic; d->d_tag != DT_NULL; ++d) {
+        switch (d->d_tag) {
+            case DT_SYMTAB: symtab = (const Elf64_Sym *) ((const uint8_t *) ehdr + d->d_un.d_ptr); break;
+            case DT_STRTAB: strtab = (const char *) ehdr + d->d_un.d_ptr; break;
+            case DT_JMPREL: rela = (const Elf64_Rela *) ((const uint8_t *) ehdr + d->d_un.d_ptr); break;
+            case DT_PLTRELSZ: rela_size = d->d_un.d_val; break;
+            default: break;
+        }
+    }
+    if (symtab == NULL || strtab == NULL || rela == NULL || rela_size % sizeof(Elf64_Rela) != 0) {
+        __android_log_print(ANDROID_LOG_WARN, "AmethystVulkan",
+                            "Vulkan loader PLT relocation metadata is incomplete");
+        return;
+    }
+
+    for (size_t i = 0; i < rela_size / sizeof(Elf64_Rela); ++i) {
+        size_t sym_index = ELF64_R_SYM(rela[i].r_info);
+        const char *name = strtab + symtab[sym_index].st_name;
+        if (strcmp(name, "android_dlopen_ext") != 0) continue;
+
+        void *target = *(void **) ((uint8_t *) ehdr + rela[i].r_offset);
+        Dl_info target_info = {0};
+        dladdr(target, &target_info);
+        __android_log_print(ANDROID_LOG_INFO, "AmethystVulkan",
+                            "libvulkan android_dlopen_ext JUMP_SLOT=%p provider=%s handle=%p",
+                            target,
+                            target_info.dli_fname ? target_info.dli_fname : "<unknown>",
+                            loader_handle);
+        return;
+    }
+    __android_log_print(ANDROID_LOG_WARN, "AmethystVulkan",
+                        "Vulkan loader has no android_dlopen_ext PLT relocation");
+#else
+    (void) loader_handle;
+    (void) loader_entry;
+    __android_log_print(ANDROID_LOG_WARN, "AmethystVulkan",
+                        "Vulkan PLT provider inspection is currently implemented for arm64");
+#endif
+}
+
 void* load_turnip_vulkan() {
     if(getenv("POJAV_LOAD_TURNIP") == NULL) return NULL;
     if(g_vulkan_ptr) return g_vulkan_ptr;
@@ -146,6 +226,7 @@ void* load_turnip_vulkan() {
     void *entry = handle ? dlsym(handle, "vkGetInstanceProcAddr") : NULL;
     Dl_info entry_info = {0};
     dladdr(entry, &entry_info);
+    if (handle != NULL) log_vulkan_dlopen_binding(handle, entry);
     __android_log_print(ANDROID_LOG_INFO, "AmethystVulkan",
                         "Turnip unique loader handle=%p gipa=%p image=%s",
                         handle, entry, entry_info.dli_fname ? entry_info.dli_fname : "<unknown>");
